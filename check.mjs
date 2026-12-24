@@ -155,6 +155,78 @@ T('设置窗口发来的请求,两个主窗口只有一个去做', async () => {
   const { g, h } = await synced(); const a = h.boot(), b = h.boot(), set = h.boot(); await h.idle(); h.opened.length = 0; set.ctx.commands['github.open'].run(); await sleep(40); A.deepEqual(h.opened, [h.file]); g.calls.length = 0
   g.star('a/new'); set.ctx.commands['github.sync'].run(); await sleep(8); ok(await h.idle()); A.equal(g.calls.filter((c) => c.path === '/user').length, 1); for (const x of [a, b, set]) x.stop()
 })
+/** 连着主 Token 的插件 + 设置页;另有组织 acme-lab(一条私有的、一条公开的)和一条自己的。 */
+const withOrg = async (o = {}) => {
+  const g = makeGithub(1), h = makeHost(g), me = 'octo-demo', p = await (async () => { ok(await h.sync()); return h.boot() })(); await h.idle()
+  g.orgs.acme = { id: 90, login: 'acme-lab', token: 'github_pat_ACME', ...o }
+  g.item(1, 'issue', '自己的', { assign: [me], updated_at: '2026-12-01T00:00:00Z' }); g.item(2, 'pr', '公司私有的', { repo: 'acme-lab/core', priv: true, review: [me] }); g.item(3, 'issue', '公司公开的', { repo: 'acme-lab/site', assign: [me], updated_at: '2026-12-02T00:00:00Z' })
+  let now; const off = h.page.mount({ update: (x) => { now = x } }); await sleep(5)
+  const find = (id) => now.groups.flatMap((x) => x.items).find((i) => i.id === id), done = async () => { await sleep(10); await h.idle(); await sleep(10) }
+  const add = async (name = 'acme-lab', token = 'github_pat_ACME') => { find('org-add')?.buttons[0].onClick(); find('org-name')?.onChange(name); await find('org-token').button.onClick(token); await done() }
+  // 换成同一枚主 Token = 再查一次列表
+  const again = async () => { find('who').buttons[0].onClick(); await find('token').button.onClick(g.token); await done() }
+  return { g, h, p, find, add, again, done, box: () => JSON.parse(h.appData.get('inbox.json')), saved: () => JSON.parse(h.secrets.get('orgs') || '{"list":[]}').list, end: () => { off(); p.stop() } }
+}
+const names = (b) => b.items.map((i) => [i.t, i.why, i.src || ''].join('/'))
+T('组织:加一枚,私有的出现;公开的不重复;类里新的在前', async () => {
+  const x = await withOrg(); await x.again(); A.deepEqual(names(x.box()), ['公司公开的/assign/', '自己的/assign/'])
+  await x.add('https://github.com/ACME-lab/core'); A.deepEqual(names(x.box()), ['公司私有的/review/90', '公司公开的/assign/', '自己的/assign/']); A.match(x.find('org-90').desc, /^看得到私有仓库/); A.equal(x.find('org-token'), undefined)
+  A.ok(x.g.calls.filter((c) => c.headers.Authorization.endsWith('ACME') && c.path.startsWith('/search')).every((c) => / org:acme-lab$/.test(c.q))); x.end()
+})
+T('组织:名字不对、别的账号的、不认的 Token 都不存', async () => {
+  const x = await withOrg({ me: { id: 8, login: 'bob' } }); await x.add('bad name'); A.match(x.find('org-token').desc, /先填组织名/); await x.add('nobody'); A.match(x.find('org-token').desc, /@bob/)
+  delete x.g.orgs.acme.me; await x.add('nobody'); A.match(x.find('org-token').desc, /找不到组织「nobody」/); await x.add('acme-lab', 'WRONG'); A.match(x.find('org-token').desc, /不认这枚/); A.deepEqual(x.saved(), []); await x.add(); A.equal(x.saved().length, 1); x.end()
+})
+T('组织:等管理员批准时照样存下并说明;批准后自己变成看得到', async () => {
+  const x = await withOrg({ pending: true }); await x.add(); A.match(x.find('org-90').desc, /还看不到私有仓库/); A.equal(x.box().items.length, 2)
+  x.g.orgs.acme.pending = false; await x.again(); A.match(x.find('org-90').desc, /^看得到/); A.equal(x.box().items.length, 3); x.end()
+})
+T('R6 组织那枚坏了、没查全:留着它上次的条目,别的照常更新;好了就恢复', async () => {
+  const x = await withOrg(); await x.add(); const at = x.box().got[90]
+  for (const set of [{ token: 'gone' }, { status: 422 }, { status: 403 }]) {
+    const was = { token: 'github_pat_ACME', status: 0 }; Object.assign(x.g.orgs.acme, was, set); const n = x.box().items.length; x.g.item(50 + n, 'issue', '新的', { assign: ['octo-demo'] }); await x.again()
+    const b = x.box(); A.equal(b.items.length, n + 1); A.ok(names(b).includes('公司私有的/review/90')); A.deepEqual(b.bad.map((y) => [y.login, y.at]), [['acme-lab', at]]); A.equal(JSON.parse(x.h.ls.get('plugin.github.box')).err, null); Object.assign(x.g.orgs.acme, was)
+  }
+  x.g.incomplete = 99; x.g.incompleteOrg = 'acme-lab'; await x.again(); await sleep(40); A.equal(x.box().bad[0].code, 'incomplete'); A.ok(names(x.box()).includes('公司私有的/review/90')); x.g.incomplete = 0
+  x.g.items[1].state = 'closed'; await x.again(); A.deepEqual(x.box().bad, []); A.ok(!names(x.box()).includes('公司私有的/review/90')); x.end()
+})
+T('组织:存着的读不出来就停下,不当成没有,也不覆盖', async () => {
+  const x = await withOrg(); await x.add(); const n = x.box().items.length; x.h.secrets.set('orgs', '{"v":1,"li'); await x.again(); A.equal(JSON.parse(x.h.ls.get('plugin.github.box')).err.code, 'orgs'); A.equal(x.box().items.length, n)
+  x.g.orgs.b = { id: 91, login: 'b-lab', token: 'github_pat_B' }; await x.add('b-lab', 'github_pat_B'); A.equal(x.h.secrets.get('orgs'), '{"v":1,"li'); x.end()
+})
+T('组织:移除后条目和 Token 都没了,断网也一样;正在跑的星标同步不受影响', async () => {
+  const x = await withOrg(); await x.add(); x.g.star('a/new'); let open; const old = x.g.request; x.g.request = async (u, i) => { if (u.includes('/user/starred') && !open) await new Promise((r) => { open = r }); return old(u, i) }
+  x.p.ctx.commands['github.sync'].run(); while (!open) await sleep(2); x.g.hook = (p) => (p.startsWith('/search') ? { status: 500 } : null)
+  await x.find('org-90').buttons[1].onClick(); await sleep(20); A.ok(!names(x.box()).some((n) => n.startsWith('公司私有的'))); A.ok(!x.h.secrets.has('orgs')); A.equal(x.find('org-90'), undefined); open(); await x.done(); ok(x.h.status()); A.ok(x.h.row(1001)); x.end()
+})
+T('组织:查到一半移除,它的条目不会又写回去', async () => {
+  const x = await withOrg(); await x.add(); let open, armed = true; const old = x.g.request
+  x.g.request = async (u, i) => { const r = await old(u, i); if (armed && i.headers.Authorization.endsWith('ACME') && u.includes('/search/')) { armed = false; await new Promise((go) => { open = go }) } return r }
+  const run = x.again(); while (!open) await sleep(2); const cut = x.find('org-90')?.buttons[1].onClick(); await cut; open(); await run; await x.done(); A.ok(!names(x.box()).some((n) => n.endsWith('/90')), names(x.box()).join()); x.end()
+})
+T('组织:查到的正在写盘时移除、之后断网:盘上也没有它的条目', async () => {
+  const x = await withOrg(); await x.add(); let open; x.h.slowWrite = (p) => (p === 'inbox.json' && !open ? new Promise((r) => { open = r }) : null)
+  const run = x.again(); while (!open) await sleep(2); x.g.hook = (p) => (p.startsWith('/search') ? { status: 500 } : null); const cut = x.find('org-90').buttons[1].onClick(); await sleep(20); open(); await cut; await run; await x.done()
+  A.ok(!names(x.box()).some((n) => n.endsWith('/90')), names(x.box()).join()); A.equal(x.box().items.length, 2); x.end()
+})
+T('组织:存着的读不出来时不换账号;换同一个账号的照常', async () => {
+  const x = await withOrg(); await x.add(); x.h.secrets.set('orgs', '坏'); x.g.me = { id: 8, login: 'bob' }; const old = x.g.token; x.find('who').buttons[0].onClick(); x.g.token = 'github_pat_BOB'; await x.find('token').button.onClick('github_pat_BOB'); await x.done()
+  A.match(x.find('token').desc, /组织 Token 读不出来/); A.equal(x.h.secrets.get('token'), old); A.equal(JSON.parse(x.h.ls.get('plugin.github.conn')).login, 'octo-demo')
+  x.g.me = { id: 7, login: 'octo-demo' }; await x.find('token').button.onClick('github_pat_BOB'); await x.done(); A.equal(x.h.secrets.get('token'), 'github_pat_BOB'); x.end()
+})
+T('组织:断开全删;换了账号,旧账号的也删并说明;换同一账号的都留着', async () => {
+  const x = await withOrg(); await x.add(); await x.again(); A.equal(x.saved().length, 1); x.g.me = { id: 8, login: 'bob' }; await x.again(); A.ok(!x.h.secrets.has('orgs')); A.match(x.find('who').desc, /^换了账号/); A.equal(x.find('org-90'), undefined)
+  await x.add(); A.equal(x.saved().length, 1); await x.find('who').buttons[1].onClick(); A.equal(x.h.secrets.size, 0); A.equal(x.h.ls.get('plugin.github.orgs'), undefined); x.end()
+})
+T('R7 组织的 Token 只在加密存储里;换一枚不多出一个;最多 8 个', async () => {
+  const x = await withOrg(); await x.add(); x.g.orgs.acme.token = 'github_pat_ACME2'; x.find('org-90').buttons[0].onClick(); A.equal(x.find('org-name'), undefined); await x.find('org-token').button.onClick('github_pat_ACME2'); await x.done(); A.deepEqual(x.saved().map((o) => o.token), ['github_pat_ACME2'])
+  A.ok(![...x.h.ls.values(), ...x.h.vault.values(), ...x.h.data.values(), ...x.h.appData.values(), JSON.stringify(x.h.notes)].some((v) => v.includes('github_pat_')))
+  for (let i = 0; i < 7; i++) { x.g.orgs[i] = { id: 100 + i, login: `o${i}`, token: `github_pat_o${i}` }; await x.add(`o${i}`, `github_pat_o${i}`) } A.equal(x.saved().length, 8); A.deepEqual(x.find('org-add').buttons, []); x.end()
+})
+T('组织名、预填链接:不要星标,名称不超过 40 字', () => {
+  for (const [a, b] of [['acme-lab', 'acme-lab'], [' @Acme ', 'Acme'], ['https://github.com/acme/x', 'acme'], ['github.com/orgs/acme/people', 'acme'], ['', ''], ['a b', ''], ['-a', ''], ['old-', 'old-'], ['a_b', ''], ['a/../b', 'a']]) A.equal(core.orgName(a), b, a)
+  const q = new URL(core.newTokenUrl(true, 'a'.repeat(39))).searchParams; A.deepEqual([q.get('target_name'), q.get('starring'), q.get('issues'), q.get('pull_requests'), q.get('name').length], ['a'.repeat(39), null, 'read', 'read', 40])
+})
 T('没有星标:不建空表', async () => { const h = makeHost(makeGithub(0)); const s = await h.sync(); ok(s); A.equal(s.note, 'empty'); A.equal(h.vault.size, 0) })
 
 const get = (g, now = Date.now) => core.client(g.request, g.token, { sleep: async () => {}, now, gate: { get: () => 0, set() {} } })

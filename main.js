@@ -67,6 +67,8 @@ const core = (() => {
   }
   /** 同一条符合几类时只留第一类。 */
   function mergeItems(lists) { const seen = new Set(); return lists.flat().filter((i) => !seen.has(i.key) && seen.add(i.key)) }
+  /** 几枚 Token 查到的合成一份:按类排,类里新的在前;同一条两枚都看得到时留前面那枚的。 */
+  const combine = (parts) => mergeItems(WHY.map((why) => parts.flat().filter((i) => i.why === why).sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0))))
 
   /** 每个人最后一次有结论的评审;只留言的不算。 */
   function reviewers(pull, reviews) {
@@ -241,9 +243,10 @@ const core = (() => {
       if (!data.length || page >= 500) throw fail('reply', 'starred') // 还说有下一页,却翻不动
     }
   }
-  /** 等我处理的。whole=false:GitHub 说这次没查全。more = 每类里没列出来的条数。 */
-  async function fetchInbox(get, login) {
-    const q = { review: `is:open is:pr archived:false review-requested:${login}`, assign: `is:open archived:false assignee:${login}`, mine: `is:open archived:false author:${login}` }
+  /** 等我处理的。org 不为空就只查这个组织的。whole=false:GitHub 说这次没查全。more = 每类里没列出来的条数。 */
+  async function fetchInbox(get, login, org = '') {
+    const at = org ? ` org:${org}` : ''
+    const q = { review: `is:open is:pr archived:false review-requested:${login}${at}`, assign: `is:open archived:false assignee:${login}${at}`, mine: `is:open archived:false author:${login}${at}` }
     const got = await Promise.all(WHY.map(async (why) => {
       const { data } = await get('search', `/search/issues?q=${encodeURIComponent(q[why])}&sort=updated&order=desc&per_page=100`)
       if (!isObj(data) || !Array.isArray(data.items)) throw fail('reply', 'search')
@@ -252,6 +255,37 @@ const core = (() => {
       return { list, whole: data.incomplete_results !== true, more: Math.max(0, (Number(data.total_count) || 0) - list.length) }
     }))
     return { items: mergeItems(got.map((g) => g.list)), whole: got.every((g) => g.whole), more: got.reduce((n, g) => n + g.more, 0) }
+  }
+  // ── 组织的 Token ────────────────────────────────────────────────────────
+  // 一枚细粒度 Token 只管一个账号或一个组织,所以组织的私有仓库各要一枚。
+  // 搜索接口每分钟最多 30 次,一枚查 3 次,所以连主 Token 最多 9 枚。重查和连点刷新仍可能超,超了按限流等
+  const MAX_ORGS = 8
+  /** 存着的组织 Token。没存过是空的;读不懂就抛错,免得当成空的写回去。 */
+  function parseOrgs(text) {
+    if (text === null || text === undefined) return []
+    let d
+    try { d = JSON.parse(text) } catch { throw fail('orgs') }
+    const num = (v) => /^\d+$/.test(str(v))
+    if (!isObj(d) || d.v !== 1 || !Array.isArray(d.list) || !d.list.every((o) => isObj(o) && num(o.id) && num(o.uid) && str(o.login) && str(o.token))) throw fail('orgs')
+    return d.list
+  }
+  /** 用户填的组织名,也认整条网址。不像组织名就是 ''。 */
+  function orgName(v) {
+    const s = str(v).trim().replace(/^(https?:\/\/)?(www\.)?github\.com\//i, '').replace(/^orgs\//i, '').replace(/^@/, '').split(/[/?#]/)[0]
+    return /^[a-z\d][a-z\d-]{0,38}$/i.test(s) ? s : ''
+  }
+  async function fetchOrg(get, name) {
+    let data
+    try { data = (await get('org', `/orgs/${encodeURIComponent(name)}`)).data } catch (e) { throw e.code === 'absent' ? fail('org_none', '', { who: name }) : e }
+    if (!isObj(data) || !Number.isInteger(data.id) || !str(data.login)) throw fail('reply', 'org')
+    return { id: String(data.id), login: data.login }
+  }
+  /** 看不看得到这个组织的私有仓库。等管理员批准的 Token 不报错,只是看不到。 */
+  async function seesPrivate(get, login) {
+    try {
+      const { data } = await get('org_repos', `/orgs/${encodeURIComponent(login)}/repos?type=private&per_page=1`)
+      return Array.isArray(data) && data.length > 0
+    } catch (e) { if (['denied', 'absent'].includes(e.code)) return false; throw e }
   }
   /** 一条的详情。PR 本身读不到(没权限)时退回只有说明和评论的版本。 */
   async function fetchDetail(get, item) {
@@ -277,9 +311,10 @@ const core = (() => {
   /** GitHub 正文里给模板用的注释不显示;太长的截断。 */
   const tidy = (md) => { const s = md.replace(/<!--[\s\S]*?-->/g, '').trim(); return s.length > 20_000 ? `${s.slice(0, 20_000)}\n\n…` : s }
 
-  const newTokenUrl = (priv) => `https://github.com/settings/personal-access-tokens/new?${new URLSearchParams({ name: 'Forsion', description: 'Read-only, for the GitHub plugin in Forsion', expires_in: '90', starring: 'read', ...(priv ? { issues: 'read', pull_requests: 'read' } : {}) })}`
+  /** 预填的新建页。组织的 Token 不能要「星标」:那是账号权限,只有归自己的 Token 才有。 */
+  const newTokenUrl = (priv, org = '') => `https://github.com/settings/personal-access-tokens/new?${new URLSearchParams({ name: `Forsion ${org}`.trim().slice(0, 40), description: 'Read-only, for the GitHub plugin in Forsion', ...(org ? { target_name: org } : { starring: 'read' }), expires_in: '90', ...(priv || org ? { issues: 'read', pull_requests: 'read' } : {}) })}`
 
-  return { WORDS, COL_TYPES, OURS, MARK, WHY, fail, hash, same, owns, rowId, toStar, toItem, mergeItems, reviewers, cellsOf, newTable, applyStars, absent, parseTable, isStars, tableLang, parseLedger, throttle, limitedUntil, client, hasNext, whoami, fetchStars, fetchInbox, fetchDetail, tidy, newTokenUrl, day }
+  return { WORDS, COL_TYPES, OURS, MARK, WHY, fail, hash, same, owns, rowId, toStar, toItem, mergeItems, combine, MAX_ORGS, parseOrgs, orgName, fetchOrg, seesPrivate, reviewers, cellsOf, newTable, applyStars, absent, parseTable, isStars, tableLang, parseLedger, throttle, limitedUntil, client, hasNext, whoami, fetchStars, fetchInbox, fetchDetail, tidy, newTokenUrl, day }
 })()
 /* @@HOST */
 
@@ -289,52 +324,65 @@ const TEXT = {
     connect: '连接', scopeRow: '要看哪些仓库', scopePub: '只看公开的', scopePriv: '加上私有的', scopePubD: '权限：只有「星标，只读」一项。公开仓库的 Issue 和 PR 不用另外给权限。', scopePrivD: '权限：星标、Issue、PR、基本信息，全部只读。私有仓库要在 GitHub 那一页自己勾选。',
     getRow: '1. 新建 Token', getDesc: '打开 GitHub 的新建页，名称、期限和权限已经填好。拉到底点「Generate token」，复制回来。', getBtn: '去 GitHub 新建', tokenRow: '2. 粘贴 Token', tokenDesc: '只存在这台电脑的系统加密存储里，不进智库。', tokenPh: 'github_pat_…', save: '连接',
     whyT: '和账户中心绑定的 GitHub 不是一回事', whyRow: '为什么要另外填一枚', whyDesc: '账户中心绑定的那个能推送代码，只给 Forsion 自己推拉项目用。插件用这枚只读的，两边互不影响。',
-    who: '已连接 @{login}', whoD: 'Token 存在这台电脑的系统加密存储里，插件只读。', whoExp: 'Token {at} 到期。', whoWrites: '这枚 Token 能改代码，建议换成只读的。插件不会用它写任何东西。', change: '换一枚', cancel: '先不换', disconnect: '断开', disconnectQ: '断开 GitHub?', disconnectM: '删掉存着的 Token 和上次查到的列表，不再同步。收藏表和里面的笔记都留着。',
+    who: '已连接 @{login}', whoD: 'Token 存在这台电脑的系统加密存储里，插件只读。', whoExp: 'Token {at} 到期。', whoWrites: '这枚 Token 能改代码，建议换成只读的。插件不会用它写任何东西。', change: '换一枚', cancel: '先不换', disconnect: '断开', disconnectQ: '断开 GitHub?', disconnectM: '删掉存着的 Token（组织的也一起删）和上次查到的列表，不再同步。收藏表和里面的笔记都留着。',
+    orgs: '公司组织的私有仓库', orgAddRow: '加一个组织', orgAddD: '一枚 Token 只管一个账号或一个组织，所以每个组织要另填一枚。只取等你处理的 Issue 和 PR；组织私有仓库的星标，GitHub 不让这种 Token 读。', orgAddBtn: '添加', orgFull: '最多加 {n} 个组织。',
+    orgNameRow: '1. 组织名', orgNameD: 'GitHub 网址里的那一段。比如 github.com/acme-lab，就填 acme-lab。', orgGetRow: '2. 新建 Token', orgGetD: '打开 GitHub 的新建页，组织、期限和权限已经填好。在那一页勾选要看的仓库，再点「Generate token」，复制回来。', orgTokenRow: '3. 粘贴 Token', orgTokenRow2: '2. 粘贴 Token', orgGetRow2: '1. 新建 Token',
+    orgSees: '看得到私有仓库。', orgBlind: '还看不到私有仓库。可能在等组织管理员批准，也可能没勾选仓库，或者选错了组织。批准后不用重填。', orgDrop: '移除', orgDropQ: '移除 {who}?', orgDropM: '删掉这个组织的 Token，不再列出它的私有条目。', orgCancel: '取消', orgSwitched: '换了账号，原来那个账号的组织 Token 已经删掉。',
+    orgAuthT: 'GitHub 不认 {who} 的 Token 了', orgErrT: '{who} 的这次没有查到', orgShown: '它的条目还是{at}查到的，其余的都是新的。', orgNever: '其余的都是新的。', orgExpT: '{who} 的 Token 快到期了',
     sync: '星标', syncRow: '收藏表', syncBtn: '立即同步', openBtn: '打开', auto: '每天一次，也可以现在同步。', privRow: '把私有仓库也写进收藏表', privDesc: '收藏表在智库里，会跟着云同步和共享走。',
     checking: '正在连接…', never: '还没有同步过。', last: '{n} 个仓库，{at} 同步。', lastAdded: '{n} 个仓库，{at} 同步，新增 {added} 个。', running: '正在同步…', reading: '正在读取星标，已有 {n} 个…', empty: '你在 GitHub 上还没有星标。', adopted: '已接上这张表。有 {n} 个星标不在里面，当作你删掉的，没有补。',
     missT: '找不到收藏表', missFound: '「{was}」不在了，在「{now}」找到了同一张。', missNone: '「{was}」不在了，可能被挪走、改名或删掉了。放回原处再同步，或者重新建一张。', useFound: '用找到的这张', alsoFound: '也是这个插件建的表。', recreate: '重新建一张', recreateQ: '重新建一张收藏表?', recreateM: '会从 GitHub 重新取全部星标。旧表里的标签和笔记不会带过来。',
     adoptT: '发现一张已有的收藏表', adoptD: '「{now}」是这个插件建的，但这台电脑上没有它的同步记录。接上以后只添加新的星标，现在缺的当作你删掉的，不补。', adopt: '接上这张', fresh: '另建一张', freshQ: '另建一张收藏表?', freshM: '已有的那张不动，也不再更新。',
     ask: 'GitHub 收藏表需要你确认一下', goto: '去看看', failT: 'GitHub 星标没有同步成功',
     startT: '还没有连接 GitHub', startD: '连接后，星标会变成一张能加标签和笔记的表，等你处理的 Issue 和 PR 会列在这里。只读，不会改动 GitHub。', startBtn: '去连接', noVault: '智库还没打开', noVaultD: '收藏表放在智库里。先打开一篇笔记。', firstT: '还没有收藏表', firstD: '第一次同步会取回你的全部星标。', openIt: '打开收藏表', failS: '没有同步成功',
-    all: '全部', refresh: '立即刷新', review: '请我评审', assign: '指派给我', mine: '我开的', draft: '草稿', comments: '{n} 条评论', checked: '{at}查过。', scopeNote: '只列这枚 Token 看得到的仓库，公司的私有仓库可能不在里面。', more: '每类只列最近更新的 100 条，还有 {n} 条没列。', none: '现在没有等你处理的', noneD: '请你评审、指派给你和你开的 Issue、PR 都会列在这里。', noneKind: '这一类现在没有。', loading: '正在查…', shown: '下面是{at}查到的。',
+    all: '全部', refresh: '立即刷新', review: '请我评审', assign: '指派给我', mine: '我开的', draft: '草稿', comments: '{n} 条评论', checked: '{at}查过。', scopeNote: '只列这枚 Token 看得到的仓库。公司组织的私有仓库要在设置里另加。', scopeOrgs: '公开仓库里的都列，私有仓库只列 Token 给了权限的。', more: '每类只列最近更新的 100 条，最多还有 {n} 条没列。', none: '现在没有等你处理的', noneD: '请你评审、指派给你和你开的 Issue、PR 都会列在这里。', noneKind: '这一类现在没有。', loading: '正在查…', shown: '下面是{at}查到的。',
     now: '刚刚', min: '{n} 分钟前', hour: '{n} 小时前', yest: '昨天', days: '{n} 天前', updated: '{at}更新',
     authT: 'GitHub 不认这枚 Token 了', authD: '可能到期了，也可能在 GitHub 上被删了。{shown}收藏表没有动。', swap: '换一枚 Token', limitT: 'GitHub 要求先等一等', limitD: '{until} 以后自动再查，不用你做什么。{shown}', offT: '连不上 GitHub', offD: '检查一下网络。{shown}', incT: 'GitHub 这次没查全', incD: '一会儿会自动再查。{shown}', errT: '这次没有查到', retry: '再试一次', expT: 'Token 快到期了', expD: '{at} 到期，到期后就查不到了。', secretT: '读不到存着的 Token',
     open: '在 GitHub 打开', copy: '复制链接', copied: '已复制链接', author: '作者', branch: '分支', change2: '改动', filesN: '{n} 个文件，+{a} −{b}', reviewK: '评审', okBy: '{who} 已批准', noBy: '{who} 要求修改', waitFor: '还等 {who}', you: '你', noReview: '还没有人评审', checks: '检查', checksD: '这里看不到，去 GitHub 看', labels: '标签', latest: '最近的评论', noBody: '没有写说明。', partial: '这枚 Token 读不到分支和评审，只显示说明和评论。', noComments: '评论没有读到。', gone: '找不到，可能是这枚 Token 没有权限，也可能已经删掉了。',
     s_open: '开着', s_openpr: '待合并', s_draft: '草稿', s_closed: '已关闭', s_merged: '已合并', sep: '、', pull: 'PR', issue: 'Issue',
     'e.no_key': '还没有连接。先填 Token。', 'e.auth': 'GitHub 不认这枚 Token，可能到期了或者填错了。请换一枚。', 'e.offline': '连不上 GitHub，检查一下网络（{d}）。', 'e.busy': 'GitHub 现在忙，晚点会再试（{d}）。', 'e.limit': 'GitHub 要求先等一等，过一会儿会自动再试。', 'e.denied': '这枚 Token 没有权限（{d}）。在 GitHub 上给它加上「Starring」只读，或者换一枚。', 'e.absent': 'GitHub 说找不到（{d}）。', 'e.api': 'GitHub 返回了错误（{d}）。', 'e.reply': 'GitHub 返回的内容认不出来（{d}），接口可能改了。', 'e.incomplete': 'GitHub 这次没查全。',
     'e.secret': '系统的加密存储现在读不了，Token 还在。解锁钥匙串后再试。', 'e.secret_save': '系统的加密存储现在用不了，Token 没有保存。', 'e.ledger': '同步记录读不出来。为了不把你删掉的又加回来，这次没有写任何东西。', 'e.corrupt': '收藏表读不出来，这次没有写任何东西。', 'e.write': '收藏表没有写进去，下次再试。', 'e.vault': '智库还没打开。先打开一篇笔记，再点同步。', 'e.unsupported': '同步要在桌面版 Forsion 的本机智库里做。', 'e.nostars': 'GitHub 说一个星标也没有，可能是 Token 少了「Starring」权限。收藏表没有动。', 'e.other': '出了点问题（{d}）。',
+    'e.org_denied': '这枚 Token 没有权限，或者组织改了名。', 'e.org_name': '先填组织名，只能有字母、数字和短横线。', 'e.org_none': 'GitHub 上找不到组织「{who}」，检查一下拼写。自己的账号不用在这里加。', 'e.org_other': '这枚 Token 是 @{who} 的，和已连接的不是同一个账号。', 'e.orgs': '存着的组织 Token 读不出来。先断开，再重新连接。',
   },
   en: {
     title: 'GitHub', inbox: 'Waiting on me', stars: 'Stars', cmdSync: 'GitHub: Sync now', cmdOpen: 'GitHub: Open stars table', cmdInbox: 'GitHub: Waiting on me',
     connect: 'Connection', scopeRow: 'Repositories to read', scopePub: 'Public only', scopePriv: 'Add private', scopePubD: 'Permission: Starring, read-only. Issues and pull requests in public repositories need nothing else.', scopePrivD: 'Permissions: Starring, Issues, Pull requests and Metadata, all read-only. Pick the private repositories yourself on the GitHub page.',
     getRow: '1. Create a token', getDesc: 'Opens GitHub\'s new-token page with the name, expiry and permissions filled in. Scroll down, choose "Generate token", and copy it.', getBtn: 'Create on GitHub', tokenRow: '2. Paste the token', tokenDesc: 'Kept only in this computer\'s encrypted storage, not in your vault.', tokenPh: 'github_pat_…', save: 'Connect',
     whyT: 'Not the GitHub account linked in the account center', whyRow: 'Why a separate token', whyDesc: 'The account linked in the account center can push code and is only used for your projects. This plugin uses a read-only token. They don\'t affect each other.',
-    who: 'Connected as @{login}', whoD: 'The token is in this computer\'s encrypted storage. The plugin only reads.', whoExp: 'The token expires on {at}.', whoWrites: 'This token can change code. A read-only one is safer. The plugin never writes with it.', change: 'Replace', cancel: 'Keep it', disconnect: 'Disconnect', disconnectQ: 'Disconnect GitHub?', disconnectM: 'Removes the saved token and the last list, and stops syncing. Your stars table and its notes stay.',
+    who: 'Connected as @{login}', whoD: 'The token is in this computer\'s encrypted storage. The plugin only reads.', whoExp: 'The token expires on {at}.', whoWrites: 'This token can change code. A read-only one is safer. The plugin never writes with it.', change: 'Replace', cancel: 'Keep it', disconnect: 'Disconnect', disconnectQ: 'Disconnect GitHub?', disconnectM: 'Removes the saved tokens, including those for organizations, and the last list, and stops syncing. Your stars table and its notes stay.',
+    orgs: 'Private company repositories', orgAddRow: 'Add an organization', orgAddD: 'A token covers one account or one organization, so each organization needs its own. Only issues and pull requests waiting on you are read. GitHub does not let these tokens read stars.', orgAddBtn: 'Add', orgFull: 'Up to {n} organizations.',
+    orgNameRow: '1. Organization', orgNameD: 'The part in its GitHub address. For github.com/acme-lab, enter acme-lab.', orgGetRow: '2. Create a token', orgGetD: 'Opens GitHub\'s new-token page with the organization, expiry and permissions filled in. Pick the repositories there, choose "Generate token", and copy it.', orgTokenRow: '3. Paste the token', orgTokenRow2: '2. Paste the token', orgGetRow2: '1. Create a token',
+    orgSees: 'Private repositories are visible.', orgBlind: 'No private repositories visible yet. An organization admin may still need to approve the token, no repositories were picked, or it belongs to another organization. Once approved, nothing needs to be entered again.', orgDrop: 'Remove', orgDropQ: 'Remove {who}?', orgDropM: 'Deletes this organization\'s token. Its private items are no longer listed.', orgCancel: 'Cancel', orgSwitched: 'You switched accounts. Organization tokens of the previous account were deleted.',
+    orgAuthT: 'GitHub no longer accepts the token for {who}', orgErrT: '{who} could not be checked', orgShown: 'Its items are from {at}. Everything else is current.', orgNever: 'Everything else is current.', orgExpT: 'The token for {who} expires soon',
     sync: 'Stars', syncRow: 'Stars table', syncBtn: 'Sync now', openBtn: 'Open', auto: 'Once a day, or now.', privRow: 'Also put private repositories in the table', privDesc: 'The table is in your vault, so it goes wherever the vault is synced or shared.',
     checking: 'Connecting…', never: 'Not synced yet.', last: '{n} repositories, synced {at}.', lastAdded: '{n} repositories, synced {at}, {added} added.', running: 'Syncing…', reading: 'Reading stars, {n} so far…', empty: 'You have no stars on GitHub yet.', adopted: 'Connected to this table. {n} stars are not in it. They count as deleted by you and were not added.',
     missT: 'Stars table not found', missFound: '"{was}" is gone. The same table is at "{now}".', missNone: '"{was}" is gone. It may have been moved, renamed or deleted. Put it back and sync again, or create a new one.', useFound: 'Use the one found', alsoFound: 'Also created by this plugin.', recreate: 'Create a new one', recreateQ: 'Create a new stars table?', recreateM: 'All stars are fetched from GitHub again. Tags and notes in the old table are not carried over.',
     adoptT: 'Found an existing stars table', adoptD: '"{now}" was made by this plugin, but this computer has no sync record for it. Once connected, only new stars are added. Ones missing now count as deleted by you.', adopt: 'Use this one', fresh: 'Create another', freshQ: 'Create another stars table?', freshM: 'The existing one stays as it is and is no longer updated.',
     ask: 'Your GitHub stars table needs a decision', goto: 'Open settings', failT: 'GitHub stars did not sync',
     startT: 'GitHub is not connected yet', startD: 'Once connected, your stars become a table you can tag and annotate, and the issues and pull requests waiting on you are listed here. Read-only: nothing changes on GitHub.', startBtn: 'Connect', noVault: 'No vault is open', noVaultD: 'The stars table lives in your vault. Open a note first.', firstT: 'No stars table yet', firstD: 'The first sync fetches all your stars.', openIt: 'Open stars table', failS: 'Sync did not finish',
-    all: 'All', refresh: 'Refresh', review: 'Review requested', assign: 'Assigned to me', mine: 'Opened by me', draft: 'Draft', comments: '{n} comments', checked: 'Checked {at}. ', scopeNote: 'Only repositories this token can see. Private company repositories may be missing.', more: 'Only the 100 most recently updated per group are listed. {n} more are not.', none: 'Nothing is waiting on you', noneD: 'Review requests, assignments, and the issues and pull requests you opened are listed here.', noneKind: 'Nothing of this kind right now.', loading: 'Checking…', shown: 'Below is what was found {at}. ',
+    all: 'All', refresh: 'Refresh', review: 'Review requested', assign: 'Assigned to me', mine: 'Opened by me', draft: 'Draft', comments: '{n} comments', checked: 'Checked {at}. ', scopeNote: 'Only repositories this token can see. Add private company repositories in settings.', scopeOrgs: 'Covers public repositories, plus the private ones your tokens can read.', more: 'Only the 100 most recently updated per group are listed. Up to {n} more are not.', none: 'Nothing is waiting on you', noneD: 'Review requests, assignments, and the issues and pull requests you opened are listed here.', noneKind: 'Nothing of this kind right now.', loading: 'Checking…', shown: 'Below is what was found {at}. ',
     now: 'just now', min: '{n} min ago', hour: '{n} h ago', yest: 'yesterday', days: '{n} days ago', updated: 'Updated {at}',
     authT: 'GitHub no longer accepts this token', authD: 'It may have expired or been deleted on GitHub. {shown}Your stars table is untouched.', swap: 'Replace token', limitT: 'GitHub asked us to wait', limitD: 'Forsion checks again after {until}. Nothing to do. {shown}', offT: 'Can\'t reach GitHub', offD: 'Check your network. {shown}', incT: 'GitHub returned partial results', incD: 'Forsion checks again shortly. {shown}', errT: 'This check did not work', retry: 'Try again', expT: 'Your token expires soon', expD: 'It expires on {at}. After that nothing can be read.', secretT: 'Can\'t read the saved token',
     open: 'Open on GitHub', copy: 'Copy link', copied: 'Link copied', author: 'Author', branch: 'Branch', change2: 'Changes', filesN: '{n} files, +{a} −{b}', reviewK: 'Review', okBy: 'approved by {who}', noBy: 'changes requested by {who}', waitFor: 'waiting for {who}', you: 'you', noReview: 'no reviews yet', checks: 'Checks', checksD: 'Not visible here, see GitHub', labels: 'Labels', latest: 'Latest comments', noBody: 'No description.', partial: 'This token can\'t read the branch or reviews. Only the description and comments are shown.', noComments: 'Comments could not be read.', gone: 'Not found. This token may lack access, or it was deleted.',
     s_open: 'Open', s_openpr: 'Open', s_draft: 'Draft', s_closed: 'Closed', s_merged: 'Merged', sep: ', ', pull: 'PR', issue: 'Issue',
     'e.no_key': 'Not connected yet. Add a token first.', 'e.auth': 'GitHub rejected this token. It may be expired or mistyped. Use a new one.', 'e.offline': 'Can\'t reach GitHub. Check your network ({d}).', 'e.busy': 'GitHub is busy. Forsion will try again later ({d}).', 'e.limit': 'GitHub asked us to wait. Forsion will try again by itself.', 'e.denied': 'This token lacks permission ({d}). Give it read-only "Starring" on GitHub, or use another one.', 'e.absent': 'GitHub says it was not found ({d}).', 'e.api': 'GitHub returned an error ({d}).', 'e.reply': 'GitHub sent something this plugin can\'t read ({d}). The API may have changed.', 'e.incomplete': 'GitHub returned partial results.',
     'e.secret': 'Encrypted storage can\'t be read right now. Your token is still there. Unlock the keychain and try again.', 'e.secret_save': 'Encrypted storage is not available, so the token was not saved.', 'e.ledger': 'The sync record can\'t be read. Nothing was written, so repositories you deleted don\'t come back.', 'e.corrupt': 'The stars table can\'t be read. Nothing was written.', 'e.write': 'The stars table was not saved. Forsion will try again.', 'e.vault': 'No vault is open. Open a note first, then sync.', 'e.unsupported': 'Syncing needs Forsion on a computer with a local vault.', 'e.nostars': 'GitHub says you have no stars. The token may lack the "Starring" permission. Your stars table is untouched.', 'e.other': 'Something went wrong ({d}).',
+    'e.org_denied': 'The token lacks permission, or the organization was renamed.', 'e.org_name': 'Enter the organization first. Letters, digits and hyphens only.', 'e.org_none': 'GitHub has no organization named "{who}". Check the spelling. Your own account does not need to be added here.', 'e.org_other': 'This token belongs to @{who}, not to the connected account.', 'e.orgs': 'The saved organization tokens can\'t be read. Disconnect, then connect again.',
   },
 }
 const uiLang = () => (ctx.getLocale?.() === 'en' ? 'en' : 'zh')
 const t = (key, vars = {}) => (TEXT[uiLang()][key] ?? key).replace(/\{(\w+)\}/g, (_, k) => String(vars[k] ?? ''))
 const both = (key) => ({ zh: TEXT.zh[key], en: TEXT.en[key] })
-const errText = (e) => (TEXT.zh[`e.${e.code}`] ? t(`e.${e.code}`, { d: e.detail }) : t('e.other', { d: e.code || '?' }))
+const errText = (e) => (TEXT.zh[`e.${e.code}`] ? t(`e.${e.code}`, { d: e.detail, who: e.who }) : t('e.other', { d: e.code || '?' }))
+
+/** 组织那一枚没查成的原因。权限的说法和主 Token 不同:它要的是 Issues 和 Pull requests。 */
+const orgErr = (b) => (['denied', 'api', 'absent'].includes(b.code) ? t('e.org_denied') : errText(b))
 
 const DAY = 24 * 3600_000, RETRY_EVERY = 3600_000, TICK = 60_000, POLL = 10 * 60_000
-const KEY = 'token', LEDGER = 'ledger.json', BOX = 'inbox.json'
+const KEY = 'token', ORGS = 'orgs', LEDGER = 'ledger.json', BOX = 'inbox.json'
 // 几个窗口(主窗口、设置窗口)各跑一份插件:同步和查询各靠一把锁只跑一次,状态和请求经 localStorage 传。
-const RUN_LOCK = 'forsion-github-run', BOX_LOCK = 'forsion-github-inbox'
-const LS = Object.fromEntries(['status', 'ask', 'ack', 'tried', 'told', 'cut', 'conn', 'box', 'priv', 'gate'].map((k) => [k, `plugin.github.${k}`]))
+const RUN_LOCK = 'forsion-github-run', BOX_LOCK = 'forsion-github-inbox', ORG_LOCK = 'forsion-github-orgs'
+const LS = Object.fromEntries(['status', 'ask', 'ack', 'tried', 'told', 'cut', 'conn', 'orgs', 'orgcut', 'box', 'priv', 'gate'].map((k) => [k, `plugin.github.${k}`]))
 
 const off = new AbortController()
 const wait = (ms) => new Promise((r) => setTimeout(r, ms))
@@ -364,6 +412,23 @@ async function readToken() {
 /** 断开或换了 Token 之后,之前发出去的请求一律作废。 */
 const aliveSince = (began, more = () => true) => () => { if (off.signal.aborted || readLs(LS.cut) >= began || !more()) throw core.fail('stopped') }
 const remember = (me) => writeLs(LS.conn, me)
+
+// 组织的 Token 存成一条机密:{ v, list: [{ id, login, uid, token, exp, writes }] },uid 是哪个账号建的。
+// 界面用的名单(不含 Token,多一个 seen = 看得到私有仓库)另放 LS.orgs,丢了下次查询会补上。
+async function readOrgs() {
+  let text
+  try { text = await ctx.secrets.get(ORGS) } catch { throw core.fail('secret') }
+  return core.parseOrgs(text)
+}
+const orgs = () => { const conn = readLs(LS.conn), list = readLs(LS.orgs); return conn && Array.isArray(list) ? list.filter((o) => o.uid === conn.uid) : [] }
+const showOrgs = (list, seen = {}) => { const had = Object.fromEntries(orgs().map((o) => [o.id, o.seen])); writeLs(LS.orgs, list.map(({ id, login, uid, exp, writes }) => ({ id, login, uid, exp, writes, seen: seen[id] ?? had[id] }))) }
+/** 改组织名单。只作废正在查的列表,星标同步不受影响。 */
+const editOrgs = (fn, seen) => navigator.locks.request(ORG_LOCK, async () => {
+  const list = fn(await readOrgs())
+  try { await (list.length ? ctx.secrets.set(ORGS, JSON.stringify({ v: 1, list })) : ctx.secrets.delete(ORGS)) } catch { throw core.fail('secret_save') }
+  writeLs(LS.orgcut, Date.now()); showOrgs(list, seen)
+  await wait(2) // 让新的查询晚于 orgcut
+})
 
 // ── 星标同步 ──────────────────────────────────────────────────────────────
 const join = (dir, name) => (dir ? `${dir}/${name}` : name)
@@ -530,14 +595,43 @@ async function run(mode, arg) {
 }
 
 // ── 等我处理的 ────────────────────────────────────────────────────────────
-let box = null // { uid, at, items, more }:上次查到的,也存在插件数据文件夹里
+// 上次查到的,也存在插件数据文件夹里:{ uid, at, items, more, got, bad }。组织的条目带 src = 组织编号。
+// got = 每个组织上次查成的时间;bad = 这次没查成的组织,它们的条目还是上次的
+let box = null
 let boxErr = null // { code, detail, until }
 let boxBusy = false
 async function loadBox() {
   let b = box // 读不到就留着手上这份,下次查到会重写
   try { b = JSON.parse((await ctx.storage.readText(BOX)) || 'null') } catch { /* 同上 */ }
   const conn = readLs(LS.conn)
-  box = b && b.v === 1 && Array.isArray(b.items) && conn && b.uid === conn.uid ? b : null
+  const mine = new Set(orgs().map((o) => o.id)), keep = (x) => !x || mine.has(x)
+  box = b && b.v === 1 && Array.isArray(b.items) && conn && b.uid === conn.uid ? { ...b, items: b.items.filter((i) => keep(i.src)), bad: (b.bad || []).filter((x) => keep(x.id)) } : null
+}
+/** 查一枚 Token 看得到的。没查全就过一会儿再查一次。 */
+async function look(get, login, org) {
+  const r = await core.fetchInbox(get, login, org)
+  if (r.whole) return r
+  await wait(3000)
+  return core.fetchInbox(get, login, org)
+}
+/** 逐个查组织。一个没查成只影响它自己:留着它上次的条目,记进 bad。 */
+async function lookOrgs(list, me, alive) {
+  const out = { parts: [], more: 0, got: {}, bad: [], seen: {} }
+  for (const o of list) {
+    const before = box ? box.items.filter((i) => i.src === o.id) : [], at = (box && box.got && box.got[o.id]) || 0
+    try {
+      const get = clientFor(o.token, alive), r = await look(get, me.login, o.login)
+      if (!r.whole) throw core.fail('incomplete')
+      out.parts.push(r.items.map((i) => ({ ...i, src: o.id }))); out.more += r.more; out.got[o.id] = Date.now()
+      if (!(orgs().find((x) => x.id === o.id) || {}).seen) out.seen[o.id] = await core.seesPrivate(get, o.login).catch((e) => { if (e.code === 'stopped') throw e })
+    } catch (e) {
+      if (e && e.code === 'stopped') throw e
+      if (!e || !e.code) console.error('[github]', e && e.name, e && e.message)
+      out.parts.push(before); out.bad.push({ id: o.id, login: o.login, code: (e && e.code) || 'other', detail: (e && e.detail) || '', at })
+      if (at) out.got[o.id] = at
+    }
+  }
+  return out
 }
 async function refresh() {
   if (!online() || boxBusy || off.signal.aborted) return
@@ -546,22 +640,26 @@ async function refresh() {
   try {
     await navigator.locks.request(BOX_LOCK, { ifAvailable: true }, async (lock) => {
       if (!lock) return // 别的窗口正在查,查完会通知
-      const alive = aliveSince(Date.now())
+      const began = Date.now(), alive = aliveSince(began, () => !(readLs(LS.orgcut) >= began))
       try {
-        const get = clientFor(await readToken(), alive)
+        const get = clientFor(await readToken(), alive), saved = await readOrgs()
         let me = readLs(LS.conn)
         if (!me || !me.uid) { me = await core.whoami(get); alive(); remember(me) }
         if (box && box.uid !== me.uid) box = null
-        let r = await core.fetchInbox(get, me.login)
-        if (!r.whole) { await wait(3000); r = await core.fetchInbox(get, me.login) }
+        const r = await look(get, me.login)
+        if (r.whole || !box) {
+          const list = saved.filter((o) => o.uid === me.uid), more = await lookOrgs(list, me, alive)
+          alive()
+          showOrgs(list, more.seen)
+          box = { v: 1, uid: me.uid, at: Date.now(), items: core.combine([r.items, ...more.parts]), more: r.more + more.more, got: more.got, bad: more.bad }
+        }
         alive()
-        if (r.whole || !box) box = { v: 1, uid: me.uid, at: Date.now(), items: r.items, more: r.more }
         boxErr = r.whole ? null : { code: 'incomplete', detail: '' }
         if (r.whole) { await ctx.storage.write(BOX, JSON.stringify(box)).catch(() => {}); alive() }
       } catch (e) {
         if (e && e.code === 'stopped') { // 断开了,或者换了 Token:后者用新的再查一次
           if (off.signal.aborted) return
-          await ctx.storage.remove(BOX).catch(() => {})
+          if (readLs(LS.cut) >= began) await ctx.storage.remove(BOX).catch(() => {})
           again = !!readLs(LS.conn)
           return
         }
@@ -576,21 +674,58 @@ async function refresh() {
 
 // ── 连接 ──────────────────────────────────────────────────────────────────
 const goSettings = () => ctx.app.openSettings?.('plugin-settings')
+const trial = (token) => core.client(send, token, { sleep: wait, now: Date.now, gate: { get: () => 0, set: gate.set } })
+/** 返回 true:换了账号,旧账号的组织 Token 一起删了。 */
 async function connect(raw) {
   const token = String(raw || '').trim()
-  const me = await core.whoami(core.client(send, token, { sleep: wait, now: Date.now, gate: { get: () => 0, set: gate.set } }))
+  const me = await core.whoami(trial(token)), was = readLs(LS.conn)
+  // 换账号要连旧账号的组织 Token 一起删,读不出来就先不换。换同一个账号的不受影响
+  const others = await readOrgs().then((l) => l.some((o) => o.uid !== me.uid), (e) => { if (was && was.uid !== me.uid) throw e; return false })
   try { await ctx.secrets.set(KEY, token) } catch { throw core.fail('secret_save') }
   writeLs(LS.cut, Date.now()) // 存好之后才作废旧的,这之前开始的都可能还拿着旧 Token
   await wait(2) // 让新的同步晚于 cut
   gate.set(null); remember(me); writeLs(LS.told, null); boxErr = null
+  const dropped = others && await editOrgs((list) => list.filter((o) => o.uid === me.uid)).then(() => true, () => false) // 没删成时查询也只用 uid 对得上的
   await loadBox()
   writeLs(LS.box, { at: Date.now(), err: null })
   redraw()
   ask('manual'); refresh()
+  return dropped
+}
+/** 加一个组织,或者给已有的换一枚。 */
+async function addOrg(name, raw) {
+  const token = String(raw || '').trim(), org = core.orgName(name), get = trial(token)
+  if (!org) throw core.fail('org_name')
+  const me = await core.whoami(get)
+  const conn = readLs(LS.conn) || await core.whoami(trial(await readToken()))
+  if (me.uid !== conn.uid) throw core.fail('org_other', '', { who: me.login })
+  const o = await core.fetchOrg(get, org), seen = await core.seesPrivate(get, o.login)
+  if (!readLs(LS.conn)) remember(conn)
+  await editOrgs((list) => {
+    if ((readLs(LS.conn) || {}).uid !== me.uid) throw core.fail('no_key') // 等的时候断开了
+    const one = { ...o, uid: me.uid, token, exp: me.exp, writes: me.writes }, at = list.findIndex((x) => x.id === o.id)
+    if (at < 0 && list.length >= core.MAX_ORGS) throw core.fail('other', 'orgs')
+    return at < 0 ? [...list, one] : list.map((x, i) => (i === at ? one : x))
+  }, { [o.id]: seen })
+  redraw(); refresh()
+}
+async function dropOrg(id) {
+  await editOrgs((list) => list.filter((o) => o.id !== id))
+  await loadBox(); redraw()
+  // 它的私有条目从盘上去掉。要等正在查的那次收手再写,免得它晚一步又写回来;可能要等几十秒,界面不等它
+  navigator.locks.request(BOX_LOCK, async () => {
+    await loadBox()
+    if (box) await ctx.storage.write(BOX, JSON.stringify(box)).catch(() => {})
+    writeLs(LS.box, { at: box ? box.at : 0, err: boxErr })
+  }).then(() => { redraw(); refresh() })
 }
 async function disconnect() {
-  try { await ctx.secrets.delete(KEY) } catch { throw core.fail('secret') }
-  writeLs(LS.cut, Date.now()); writeLs(LS.conn, null); gate.set(null)
+  // 先删组织的:中途失败时主 Token 还在,界面还是「已连接」,能再点一次
+  await navigator.locks.request(ORG_LOCK, async () => {
+    try { await ctx.secrets.delete(ORGS); await ctx.secrets.delete(KEY) } catch { throw core.fail('secret') }
+    writeLs(LS.cut, Date.now()); writeLs(LS.conn, null); writeLs(LS.orgs, null)
+  })
+  gate.set(null)
   box = null; boxErr = null
   await ctx.storage.remove(BOX).catch(() => {})
   writeLs(LS.box, { at: Date.now(), err: null })
@@ -610,6 +745,7 @@ async function ask(kind, arg) {
 }
 function onStorage(e) {
   if (e.key === LS.status || e.key === LS.conn || e.key === LS.priv) redraw()
+  if (e.key === LS.orgs) loadBox().then(redraw)
   if (e.key === LS.box) { boxErr = (readLs(LS.box) || {}).err || null; loadBox().then(redraw) }
   if (e.key !== LS.ask || !e.newValue || !root()) return
   const m = readLs(LS.ask)
@@ -701,11 +837,19 @@ const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls)
 const button = (cls, label, run) => { const b = el('button', cls, label); b.type = 'button'; b.onclick = run; return b }
 const openUrl = (u) => { if (/^https:\/\/github\.com\//.test(u)) window.open(u, '_blank') }
 
-/** 出错时的一条提示。列表照旧留在下面。 */
-function warning() {
-  const shown = box ? t('shown', { at: ago(box.at) }) : '', e = boxErr
-  const conn = readLs(LS.conn)
-  if (!e) return conn && conn.exp && conn.exp - Date.now() < 7 * DAY ? [t('expT'), t('expD', { at: dateOf(conn.exp) }), t('swap'), goSettings] : null
+/** 要提醒的事,列表照旧留在下面。整个没查成只说这一条;否则没查成的组织和快到期的 Token 各说一条。 */
+function warnings() {
+  if (boxErr) return [warning(boxErr)]
+  const soon = (o) => o && o.exp && o.exp - Date.now() < 7 * DAY, conn = readLs(LS.conn), bad = (box && box.bad) || []
+  const exp = (title, o) => [title, t('expD', { at: dateOf(o.exp) }), t('swap'), goSettings]
+  return [
+    ...bad.map((b) => { const rest = b.at ? t('orgShown', { at: ago(b.at) }) : t('orgNever'); return b.code === 'auth' ? [t('orgAuthT', { who: b.login }), rest, t('swap'), goSettings] : [t('orgErrT', { who: b.login }), `${orgErr(b)}${uiLang() === 'zh' ? '' : ' '}${rest}`, t('retry'), refresh] }),
+    ...(soon(conn) ? [exp(t('expT'), conn)] : []),
+    ...orgs().filter((o) => soon(o) && !bad.some((b) => b.id === o.id)).map((o) => exp(t('orgExpT', { who: o.login }), o)),
+  ]
+}
+function warning(e) {
+  const shown = box ? t('shown', { at: ago(box.at) }) : ''
   if (e.code === 'auth') return [t('authT'), t('authD', { shown }), t('swap'), goSettings]
   if (e.code === 'limit') return [t('limitT'), t('limitD', { until: clock(e.until || Date.now() + 60_000), shown })]
   if (e.code === 'offline') return [t('offT'), t('offD', { shown }), t('retry'), refresh]
@@ -716,7 +860,7 @@ function warning() {
 
 function mountInbox(host, view) {
   const page = host.appendChild(el('div', 'ghx'))
-  let gone = false, kind = 'all', selected = '', turn = 0, empty = null, head = null, seg = null, key = '', detail = null, uid = (readLs(LS.conn) || {}).uid
+  let gone = false, kind = 'all', selected = '', turn = 0, empty = null, head = null, seg = null, key = '', detail = null, from = '', uid = (readLs(LS.conn) || {}).uid
   const isShown = () => page.isConnected && page.getClientRects().length > 0 && !document.hidden
   const clear = () => { empty?.dispose(); empty = null; page.textContent = '' }
   const makeHead = () => {
@@ -729,7 +873,7 @@ function mountInbox(host, view) {
   const dropHead = () => { seg?.dispose(); head?.dispose(); seg = head = null }
   const pick = (item) => {
     if (!view?.extendView) return openUrl(item.url)
-    selected = item.key
+    selected = item.key; from = item.src || ''
     detail = view.extendView.open({ id: `item-${item.key}`, title: () => `${item.repo.split('/')[1]} #${item.n}`, side: 'right', mount: (body) => mountDetail(body, item), onClose: () => { if (selected === item.key) { selected = ''; if (!gone) draw() } } })
     draw()
   }
@@ -749,22 +893,22 @@ function mountInbox(host, view) {
     try { saved = await ctx.secrets.has(KEY) } catch { /* 读不了不等于没填 */ }
     if (gone || my !== turn) return
     const now = (readLs(LS.conn) || {}).uid
-    if (!saved || now !== uid) { uid = now; const d = detail; detail = null; d?.close() } // 断开或换了账号,开着的详情一起收掉
+    if (!saved || now !== uid || (detail && from && !orgs().some((o) => o.id === from))) { uid = now; const d = detail; detail = null; d?.close() } // 断开、换了账号或移除了它的组织,开着的详情一起收掉
     const blankAs = (o) => { const k = JSON.stringify([o.title, o.line, uiLang()]); if (k === key && empty) return; key = k; clear(); empty = ctx.ui.mountEmptyState(page, o) }
     if (!saved) { dropHead(); return blankAs({ icon: 'git-branch', title: t('startT'), line: t('startD'), action: { label: t('startBtn'), run: goSettings } }) }
     makeHead()
-    const warn = warning()
-    if (!box && !warn) return blankAs({ icon: 'git-branch', title: t('loading'), line: '' })
-    if (box && !box.items.length && !warn) return blankAs({ icon: 'git-branch', title: t('none'), line: t('noneD') })
+    const warn = warnings()
+    if (!box && !warn.length) return blankAs({ icon: 'git-branch', title: t('loading'), line: '' })
+    if (box && !box.items.length && !warn.length) return blankAs({ icon: 'git-branch', title: t('none'), line: t('noneD') })
     key = ''
     const top = page.scrollTop, focus = page.contains(document.activeElement) ? document.activeElement.dataset.key : ''
     clear()
     const list = page.appendChild(el('div', 'ghx-in'))
-    if (warn) {
+    for (const one of warn) {
       const w = list.appendChild(el('div', 'ghx-warn')), words = w.appendChild(el('div'))
       w.setAttribute('role', 'status')
-      words.append(el('b', '', warn[0]), el('span', '', warn[1]))
-      if (warn[2]) w.append(button('btn primary sm', warn[2], warn[3]))
+      words.append(el('b', '', one[0]), el('span', '', one[1]))
+      if (one[2]) w.append(button('btn primary sm', one[2], one[3]))
     }
     if (box) {
       const items = box.items.filter((i) => kind === 'all' || i.kind === kind)
@@ -774,7 +918,7 @@ function mountInbox(host, view) {
       }
       if (!items.length) list.append(el('div', 'ghx-foot', t('noneKind')))
       if (box.more) list.append(el('div', 'ghx-foot', t('more', { n: box.more })))
-      list.append(el('div', 'ghx-foot', (warn ? '' : t('checked', { at: ago(box.at) })) + t('scopeNote')))
+      list.append(el('div', 'ghx-foot', (boxErr ? '' : t('checked', { at: ago(box.at) })) + t(orgs().length ? 'scopeOrgs' : 'scopeNote')))
     }
     page.scrollTop = top
     if (focus) [...page.querySelectorAll('.ghx-row')].find((b) => b.dataset.key === focus)?.focus({ preventScroll: true })
@@ -798,6 +942,13 @@ function mountInbox(host, view) {
   return () => { gone = true; views.delete(draw); clearInterval(beat); seen?.disconnect(); offLocale?.(); empty?.dispose(); dropHead(); page.remove() }
 }
 
+/** 这一条是哪枚 Token 查到的,详情就用哪枚;那个组织已经移除就当找不到。 */
+async function tokenOf(item) {
+  if (!item.src) return readToken()
+  const o = (await readOrgs()).find((x) => x.id === item.src)
+  if (!o) throw core.fail('absent')
+  return o.token
+}
 /** 右侧详情。名称、链接先用列表里的,其余现取,不存盘。 */
 function mountDetail(body, item) {
   const page = body.appendChild(el('div', 'ghx'))
@@ -836,7 +987,7 @@ function mountDetail(body, item) {
   const load = async () => {
     draw(null)
     try {
-      const d = await core.fetchDetail(clientFor(await readToken(), aliveSince(Date.now(), () => !gone)), item)
+      const d = await core.fetchDetail(clientFor(await tokenOf(item), aliveSince(Date.now(), () => !gone)), item)
       if (!gone) draw(d)
     } catch (e) {
       if (gone || off.signal.aborted) return
@@ -889,7 +1040,8 @@ function mountStars(host, view) {
 }
 
 function mountSettings(page) {
-  let saved = null, msg = '', scope = 'pub', changing = false, gone = false
+  let saved = null, msg = '', scope = 'pub', changing = false, gone = false, form = null, orgMsg = ''
+  // form = 正在填的组织:{ name, fixed },fixed = 给已有的换一枚
   const draw = () => {
     if (gone) return
     if (!online()) { page.update({ state: { kind: 'empty', title: t('title'), desc: t('e.unsupported') } }); return }
@@ -906,6 +1058,7 @@ function mountSettings(page) {
       ] })
       if (!changing) groups.push({ id: 'why', title: t('whyT'), items: [{ type: 'button', id: 'why', title: t('whyRow'), desc: t('whyDesc'), buttons: [] }] })
     }
+    if (saved && !changing) groups.push(orgGroup())
     if (s.phase === 'ask' && s.ask) {
       const a = s.ask, again = (label, title, message) => ({ label, confirm: { title, message, confirmLabel: label, danger: false }, onClick: () => ask('recreate') })
       groups.push({ id: 'ask', title: t(a.kind === 'adopt' ? 'adoptT' : 'missT'), items: [{ type: 'button', id: 'ask', title: a.now || a.was, desc: t(a.kind === 'adopt' ? 'adoptD' : a.now ? 'missFound' : 'missNone', a),
@@ -918,13 +1071,34 @@ function mountSettings(page) {
     ] })
     page.update({ groups })
   }
+  const orgGroup = () => {
+    const list = orgs(), gap = uiLang() === 'zh' ? '' : ' ', edit = (f) => { form = f; orgMsg = ''; draw() }
+    const items = list.map((o) => ({ type: 'button', id: `org-${o.id}`, title: o.login, desc: [t(o.seen ? 'orgSees' : 'orgBlind'), o.writes && t('whoWrites'), o.exp && t('whoExp', { at: dateOf(o.exp) })].filter(Boolean).join(gap),
+      buttons: [{ label: t('change'), onClick: () => edit({ name: o.login, fixed: true }) }, { label: t('orgDrop'), confirm: { title: t('orgDropQ', { who: o.login }), message: t('orgDropM'), confirmLabel: t('orgDrop'), danger: true }, onClick: () => tryOrg(() => dropOrg(o.id)) }] }))
+    if (form) {
+      const go = () => { const org = core.orgName(form.name); if (!org) { orgMsg = t('e.org_name'); return draw() } window.open(core.newTokenUrl(true, org), '_blank') }
+      const save = (v) => { const { name } = form; if (String(v || '').trim()) return tryOrg(() => addOrg(name, v)) }
+      items.push(
+        ...(form.fixed ? [] : [{ type: 'input', id: 'org-name', title: t('orgNameRow'), desc: t('orgNameD'), placeholder: 'acme-lab', value: form.name, onChange: (v) => { form.name = v } }]),
+        { type: 'button', id: 'org-get', title: t(form.fixed ? 'orgGetRow2' : 'orgGetRow'), desc: t('orgGetD'), buttons: [{ label: t('getBtn'), kind: 'primary', onClick: go }] },
+        { type: 'input', id: 'org-token', inputType: 'password', title: t(form.fixed ? 'orgTokenRow2' : 'orgTokenRow'), desc: orgMsg || t('tokenDesc'), placeholder: t('tokenPh'), button: { label: t('save'), onClick: save } },
+        { type: 'button', id: 'org-cancel', title: form.fixed ? form.name : t('orgAddRow'), buttons: [{ label: t('orgCancel'), onClick: () => edit(null) }] })
+    } else if (list.length >= core.MAX_ORGS) items.push({ type: 'button', id: 'org-add', title: t('orgAddRow'), desc: orgMsg || t('orgFull', { n: core.MAX_ORGS }), buttons: [] })
+    else items.push({ type: 'button', id: 'org-add', title: t('orgAddRow'), desc: orgMsg || t('orgAddD'), buttons: [{ label: t('orgAddBtn'), onClick: () => edit({ name: '' }) }] })
+    return { id: 'orgs', title: t('orgs'), items }
+  }
+  async function tryOrg(work) {
+    orgMsg = t('checking'); draw()
+    try { await work(); form = null; orgMsg = '' } catch (e) { orgMsg = errText(e && e.code ? e : { code: 'other', detail: '' }) }
+    draw()
+  }
   async function tryConnect(value) {
     if (!String(value || '').trim()) return
     msg = t('checking'); draw()
-    try { await connect(value); saved = true; changing = false; msg = '' } catch (e) { msg = errText(e && e.code ? e : { code: 'other', detail: '' }) }
+    try { const dropped = await connect(value); saved = true; changing = false; msg = dropped ? t('orgSwitched') : ''; form = null } catch (e) { msg = errText(e && e.code ? e : { code: 'other', detail: '' }) }
     draw()
   }
-  async function drop() { try { await disconnect(); saved = false; msg = '' } catch (e) { msg = errText(e) } draw() }
+  async function drop() { try { await disconnect(); saved = false; msg = ''; form = null } catch (e) { msg = errText(e) } draw() }
   views.add(draw)
   draw()
   ctx.secrets?.has(KEY).then((v) => { saved = v; draw() }, () => { saved = true; msg = t('e.secret'); draw() })

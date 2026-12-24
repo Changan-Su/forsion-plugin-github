@@ -46,7 +46,7 @@ export function makeHost(g, o = {}) {
   const layer = (m) => ({
     readText: async (p) => { if (h.readFails?.(p)) throw new Error('EIO'); return m.has(p) ? m.get(p) : null },
     remove: async (p) => void m.delete(p),
-    write: async (p, d) => { if (h.crashAt?.(`data:${p}`)) throw new Error('CRASH'); m.set(p, d) },
+    write: async (p, d) => { if (h.crashAt?.(`data:${p}`)) throw new Error('CRASH'); await h.slowWrite?.(p); m.set(p, d) },
   })
   h.boot = () => {
     let disposed = false

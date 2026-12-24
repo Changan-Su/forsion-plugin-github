@@ -1,14 +1,14 @@
 /**
  * 真界面台架:隔离的 Forsion(临时 home + 临时智库)里装上真的 main.js,网络换成假 GitHub,别的都是真的
  * (系统加密存储、设置窗口、多维表、落盘)。
- *   GENESIS_DESKTOP=<已构建的 desktop 检出> node test/ui.cjs [main|size|net]
- * main = 从没连接走到各种出错;size = 3000 个星标的耗时;net = 不换网络,用公开接口和乱写的 Token 核对真的 ctx.net。截图写进 .raw/。
+ *   GENESIS_DESKTOP=<已构建的 desktop 检出> node test/ui.cjs [main|org|size|net]
+ * main = 从没连接走到各种出错;org = 加公司组织、看它的私有 PR、那枚 Token 失效、移除;size = 3000 个星标的耗时;net = 不换网络,用公开接口和乱写的 Token 核对真的 ctx.net。截图写进 .raw/。
  * 要占 GUI 锁,在 Forsion 仓里用 .claude/skills/forsion-demo/scripts/locked-run.cjs 跑。
  */
 const fs = require('fs'), path = require('path')
 const REPO = path.join(__dirname, '..')
 const { open } = require(path.join(REPO, '../../.claude/skills/forsion-demo/scripts/shoot-lib.cjs'))
-const SIZE = process.argv[2] === 'size', NET = process.argv[2] === 'net'
+const SIZE = process.argv[2] === 'size', NET = process.argv[2] === 'net', ORG = process.argv[2] === 'org'
 let vault, home, failed = 0
 const check = (n, ok, d = '') => { if (!ok) failed++; console.log(`${ok ? 'PASS' : 'FAIL'}  ${n}${d === '' ? '' : '  | ' + d}`) }
 const until = async (f, ms = 15000) => { const end = Date.now() + ms; for (;;) { try { const v = await f(); if (v) return v } catch { /* 还没好 */ } if (Date.now() > end) return false; await new Promise((r) => setTimeout(r, 100)) } }
@@ -25,10 +25,12 @@ g.item(77, 'pr', '画布支持框选', { repo: 'octo-notes/canvas', review: [me]
 g.item(311, 'issue', '导出 PDF 时中文标点被截断', { assign: [me], who: 'ana-demo' })
 g.item(12, 'pr', '同步时跳过没变的文件', { repo: 'octo-notes/sync', who: me, draft: true })
 g.item(9, 'issue', '一个标题特别长的 Issue:在很窄的窗口里也要能完整读到,不能把右边的时间挤出去,也不能横着滚 averyveryverylongwordwithoutanyspaces', { assign: [me] })
+if (${ORG}) { g.orgs.acme = { id: 90, login: 'acme-lab', token: 'github_pat_ACME' }; g.item(58, 'pr', '结算页改成分步填写', { repo: 'acme-lab/checkout', priv: true, review: [me], body: '公司内部的说明', comments: [c('ana-demo', '只有组织那枚看得到这句。')] }); g.item(6, 'issue', '图表图例换行', { repo: 'acme-lab/charts', assign: [me] }) }
 const added = new Set()
 const shared = async (url, init) => {
   const f = JSON.parse(localStorage.getItem('fake') || '{}')
   Object.assign(g, { offline: !!f.offline, status: f.status || 0, headers: f.headers || {}, token: f.token || 'github_pat_TEST', noPull: !!f.noPull })
+  if (g.orgs.acme) Object.assign(g.orgs.acme, { pending: !!f.pending, token: f.acme || 'github_pat_ACME' })
   for (const n of f.add || []) if (!added.has(n)) { added.add(n); g.star(n) }
   for (const s of g.stars) if (f.stars && f.stars[s.full_name]) s.stargazers_count = f.stars[s.full_name]
   for (const n of f.drop || []) g.stars = g.stars.filter((s) => s.full_name !== n)
@@ -82,7 +84,7 @@ const raw = (n) => path.join(REPO, '.raw', n + '.png')
     await space(); check('没连接时说明缺什么', await until(() => win.getByText('还没有连接 GitHub').count(), 8000)); await s.sleep(500); if (!SIZE) await s.shot('empty')
     check('没填 Token 时不建表', !fs.existsSync(file()))
     let sp = await settings()
-    if (!SIZE) {
+    if (!SIZE && !ORG) {
       await sp.screenshot({ path: raw('settings-empty') })
       await sp.evaluate(() => { window.open = (u) => { window.__opened = u } })
       await sp.getByRole('button', { name: '去 GitHub 新建' }).click(); const pub = new URL(await sp.evaluate(() => window.__opened)); check('缺省的预填链接只要星标', pub.pathname === '/settings/personal-access-tokens/new' && pub.searchParams.get('starring') === 'read' && !pub.searchParams.has('issues'))
@@ -91,7 +93,7 @@ const raw = (n) => path.join(REPO, '.raw', n + '.png')
     }
     // ── 连接,建表
     await sp.locator('input[type="password"]').fill('github_pat_TEST'); const t0 = Date.now(); await sp.getByRole('button', { name: '连接', exact: true }).last().click()
-    await until(() => sp.getByText('已连接 @octo-demo').count(), 8000); if (!SIZE) await sp.close()
+    await until(() => sp.getByText('已连接 @octo-demo').count(), 8000); if (!SIZE && !ORG) await sp.close()
     check('收藏表建出来了(中途关掉设置窗口)', await until(async () => fs.existsSync(file()) && (await st()).phase === 'ok', 90000), `${Date.now() - t0}ms,${rows().length} 行,${(fs.statSync(file()).size / 1024).toFixed(0)} KB`)
     if (SIZE) {
       await sp.close(); await s.sleep(500); const t1 = Date.now(); await run('github.open'); await win.waitForSelector('[data-row]', { timeout: 30000 }); console.log(`NOTE  打开 3000 行的表 ${Date.now() - t1}ms(含 700ms 的窗口应答等待)`); await s.sleep(800); await s.shot('size-table')
@@ -102,6 +104,23 @@ const raw = (n) => path.join(REPO, '.raw', n + '.png')
       const t2 = Date.now(), at0 = (await st()).at; await run('github.sync'); let worst = 0
       await until(async () => { const a = Date.now(); const x = await st(); worst = Math.max(worst, Date.now() - a); return x.phase === 'ok' && x.at > at0 }, 60000)
       check('3000 行都变一次再同步', !!row('a/new-one') && rows().filter((r) => r.cells.stars === 7).length === 2992, `${Date.now() - t2}ms,界面最长卡 ${worst}ms`)
+      return
+    }
+    if (ORG) {
+      const add = sp.getByRole('button', { name: '添加', exact: true }), get = sp.getByRole('button', { name: '去 GitHub 新建' }), token = sp.locator('input[type="password"]'), save = sp.getByRole('button', { name: '连接', exact: true }).last()
+      await space(); check('加组织之前没有公司私有的', await until(async () => await win.locator('.ghx-row').count() === 6, 12000)); await s.shot('org-before')
+      await sp.evaluate(() => { window.open = (u) => { window.__opened = u }; window.confirm = (m) => { window.__asked = m; return true } })
+      await add.scrollIntoViewIfNeeded(); await sp.screenshot({ path: raw('org-add') }); await add.click(); await get.click(); check('没填组织名先提醒,不打开网页', await until(() => sp.getByText('先填组织名').count(), 4000) && !(await sp.evaluate(() => window.__opened)))
+      await sp.getByPlaceholder('acme-lab').fill('https://github.com/acme-lab'); await get.click(); const q = new URL(await sp.evaluate(() => window.__opened)).searchParams; check('预填链接归这个组织,不要星标', q.get('target_name') === 'acme-lab' && !q.has('starring') && q.get('pull_requests') === 'read')
+      await token.fill('WRONG'); await save.click(); check('错的 Token 说人话,填过的组织名还在', await until(() => sp.getByText('GitHub 不认这枚 Token').count(), 6000) && await sp.getByPlaceholder('acme-lab').inputValue() !== ''); await sp.screenshot({ path: raw('org-form') })
+      await fake({ pending: true }); await token.fill('github_pat_ACME'); await save.click(); check('等批准时照样连上,说明看不到', await until(() => sp.getByText('还看不到私有仓库').count(), 8000)); await sp.screenshot({ path: raw('org-pending') })
+      await fake({}); await win.getByRole('button', { name: '立即刷新' }).click(); check('批准后不用重填,私有 PR 出现,公开的不重复', await until(async () => await win.locator('.ghx-row').count() === 7, 12000)); check('设置窗口跟着变', await until(() => sp.getByText('看得到私有仓库。').count(), 5000)); await sp.screenshot({ path: raw('org-on') })
+      const leak = require('child_process').spawnSync('grep', ['-rlE', 'github_pat_(TEST|ACME)', home, vault, '--exclude=main.js'], { encoding: 'utf8' }).stdout.trim(); check('两枚 Token 都不在任何文件里', !leak, leak)
+      const row58 = win.locator('.ghx-row', { hasText: '分步填写' }); await row58.click(); check('私有 PR 的详情用组织那枚取到', await until(() => win.locator('.ghx-d').getByText('只有组织那枚看得到').count(), 8000)); await s.sleep(500); await s.shot('org-detail')
+      await fake({ acme: 'gone' }); await win.getByRole('button', { name: '立即刷新' }).click(); check('组织那枚失效:点名说清楚,它的条目还在', await until(async () => await win.getByText('GitHub 不认 acme-lab 的 Token 了').count() && await win.locator('.ghx-row').count() === 7, 12000)); await s.sleep(400); await s.shot('org-bad')
+      await s.ev(() => localStorage.setItem('forsion_theme_pref', 'dark')); await win.reload({ waitUntil: 'domcontentloaded' }); await until(() => s.ev(() => !!window.__github)); await s.sleep(1500); await space(); await until(() => win.locator('.ghx-warn').count(), 12000)
+      await app.evaluate(({ BrowserWindow }) => { const b = BrowserWindow.getAllWindows().sort((a, z) => z.getContentSize()[0] - a.getContentSize()[0])[0]; b.setMinimumSize(300, 300); b.setContentSize(720, 800) }); await s.sleep(900); await s.shot('org-bad-dark-narrow'); check('暗色窄窗不横着滚', await overflow() === 0)
+      await fake({}); await row58.click(); await until(() => win.locator('.ghx-kv').count(), 8000); await sp.evaluate(() => { window.confirm = (m) => { window.__asked = m; return true } }); await sp.getByRole('button', { name: '移除' }).click(); check('移除先确认,然后条目和开着的详情一起收掉', await until(async () => await win.locator('.ghx-row').count() === 6 && await win.locator('.ghx-d').count() === 0, 12000) && (await sp.evaluate(() => window.__asked)).startsWith('移除 acme-lab')); check('提示也收掉', await until(async () => await win.locator('.ghx-warn').count() === 0, 5000)); await sp.screenshot({ path: raw('org-off') })
       return
     }
     const leak = require('child_process').spawnSync('grep', ['-rlE', 'github_pat_TEST', home, vault, '--exclude=main.js'], { encoding: 'utf8' }).stdout.trim(); check('Token 不在任何文件里', !leak, leak)
