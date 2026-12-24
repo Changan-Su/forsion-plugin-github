@@ -190,7 +190,7 @@ const core = (() => {
         if (until > now()) throw fail('limit', '', { until })
         let err
         try {
-          const res = await request(API + path, { method: 'GET', timeoutMs: 30_000, headers: { Authorization: `Bearer ${token}`, Accept: accept, 'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'Forsion-GitHub-Plugin' } })
+          const res = await request(API + path, { method: 'GET', timeoutMs: 30_000, headers: { Authorization: `Bearer ${token}`, Accept: accept, 'X-GitHub-Api-Version': '2022-11-28' } })
           alive()
           const headers = res.headers || {}
           let data, readable = true
@@ -237,7 +237,7 @@ const core = (() => {
       if (!Array.isArray(data)) throw fail('reply', 'starred')
       for (const x of data) { const s = toStar(x); if (!s) throw fail('reply', 'starred'); out.set(s.id, s) }
       onPage(out.size)
-      if (!hasNext(headers)) return out
+      if (!hasNext(headers) && data.length < 100) return out // 满 100 个却没说有下一页,再翻一页确认
       if (!data.length || page >= 500) throw fail('reply', 'starred') // 还说有下一页,却翻不动
     }
   }

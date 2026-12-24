@@ -35,9 +35,9 @@ T('英文界面:文件名、列名是英文,之后换语言不改名、状态词
   A.equal(h.db().columns[0].name, 'Repository'); h.locale = 'zh'; g.star('a/b'); ok(await h.sync())
   A.deepEqual(dbs(h), ['Plugins/github/Stars.db']); A.equal(h.row(1001).cells.state, 'Starred')
 })
-T('翻页取全;同时在飞不超过 3 个;每个请求都是 GET,都带 User-Agent', async () => {
+T('翻页取全;同时在飞不超过 3 个;每个请求都是 GET', async () => {
   const { g, h } = await synced(250); A.equal(h.db().rows.length, 250); g.calls.length = 0; ok(await h.sync()); A.equal(g.calls.filter((c) => c.path === '/user/starred').length, 3)
-  A.ok(g.peak <= 3); A.ok(g.calls.every((c) => c.method === 'GET' && c.headers['User-Agent']))
+  A.ok(g.peak <= 3); A.ok(g.calls.every((c) => c.method === 'GET'))
 })
 T('重复同步:不多出行,没变化就不写', async () => { const { h } = await synced(); const n = h.writes, before = h.vault.get(h.file); ok(await h.sync()); A.equal(h.writes, n); A.equal(h.vault.get(h.file), before) })
 T('R1 单元格:改过的、清空的不动;没改的更新;自己的列、标签、正文、行序不碰', async () => {

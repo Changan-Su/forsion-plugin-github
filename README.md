@@ -68,6 +68,7 @@ This is an unofficial third-party plugin.
 node check.mjs            # 单测：假 GitHub + 假宿主，跑真的 main.js
 node test/ui.cjs main     # 真界面台架，要先设 GENESIS_DESKTOP 指向一份构建好的 desktop
 node test/ui.cjs size     # 3000 个星标的耗时
+node test/ui.cjs net      # 不换网络，用公开接口和乱写的 Token 核对真的网络通道
 sh install.sh dev         # 装进 ~/.forsion-dev
 ```
 

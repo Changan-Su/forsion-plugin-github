@@ -18,7 +18,6 @@ function makeGithub(n = 3) {
       if (u.host !== 'api.github.com') throw Object.assign(new Error(`${u.host} is not in`), { code: 'net_domain_not_declared' })
       if (g.hook) { const r = g.hook(p, u); if (r) return reply(r.status, r.data || {}, r.headers) }
       if (g.offline) throw Object.assign(new Error('net::ERR_INTERNET_DISCONNECTED https://secret.example'), { code: 'net_failed' })
-      if (!init.headers['User-Agent']) return reply(403, { message: 'Request forbidden by administrative rules' })
       if (init.headers.Authorization !== `Bearer ${g.token}`) return reply(401, { message: 'Bad credentials' })
       if (g.status) return reply(g.status, { message: 'x' }, g.headers)
       if (p === '/user') return reply(200, g.me)

@@ -1,14 +1,14 @@
 /**
  * 真界面台架:隔离的 Forsion(临时 home + 临时智库)里装上真的 main.js,网络换成假 GitHub,别的都是真的
  * (系统加密存储、设置窗口、多维表、落盘)。
- *   GENESIS_DESKTOP=<已构建的 desktop 检出> node test/ui.cjs [main|size]
- * main = 从没连接走到各种出错;size = 3000 个星标的耗时。截图写进 .raw/。
+ *   GENESIS_DESKTOP=<已构建的 desktop 检出> node test/ui.cjs [main|size|net]
+ * main = 从没连接走到各种出错;size = 3000 个星标的耗时;net = 不换网络,用公开接口和乱写的 Token 核对真的 ctx.net。截图写进 .raw/。
  * 要占 GUI 锁,在 Forsion 仓里用 .claude/skills/forsion-demo/scripts/locked-run.cjs 跑。
  */
 const fs = require('fs'), path = require('path')
 const REPO = path.join(__dirname, '..')
 const { open } = require(path.join(REPO, '../../.claude/skills/forsion-demo/scripts/shoot-lib.cjs'))
-const SIZE = process.argv[2] === 'size'
+const SIZE = process.argv[2] === 'size', NET = process.argv[2] === 'net'
 let vault, home, failed = 0
 const check = (n, ok, d = '') => { if (!ok) failed++; console.log(`${ok ? 'PASS' : 'FAIL'}  ${n}${d === '' ? '' : '  | ' + d}`) }
 const until = async (f, ms = 15000) => { const end = Date.now() + ms; for (;;) { try { const v = await f(); if (v) return v } catch { /* 还没好 */ } if (Date.now() > end) return false; await new Promise((r) => setTimeout(r, 100)) } }
@@ -35,7 +35,7 @@ const shared = async (url, init) => {
   return g.request(url, init)
 }
 const T = (window.__github = { real: ctx, g, commands: {} })
-ctx = Object.create(ctx, { net: { value: { request: shared } }, registerCommand: { value: (x) => { T.commands[x.id] = x; return T.real.registerCommand(x) } } })
+ctx = Object.create(ctx, { ${NET ? '' : 'net: { value: { request: shared } },'} registerCommand: { value: (x) => { T.commands[x.id] = x; return T.real.registerCommand(x) } } })
 `
 const seed = (x) => {
   vault = x.vault; home = x.home
@@ -50,7 +50,7 @@ const row = (name) => rows().find((r) => r.cells.title === name)
 const raw = (n) => path.join(REPO, '.raw', n + '.png')
 
 ;(async () => {
-  const s = await open({ dir: REPO, tag: `github-${SIZE ? 'size' : 'main'}`, space: 'amadeus', beforeLaunch: seed, settle: 900 })
+  const s = await open({ dir: REPO, tag: `github-${process.argv[2] || 'main'}`, space: 'amadeus', beforeLaunch: seed, settle: 900 })
   const { win, app } = s
   win.setDefaultTimeout(8000)
   const st = () => s.ev(() => JSON.parse(localStorage.getItem('plugin.github.status') || '{}'))
@@ -69,6 +69,15 @@ const raw = (n) => path.join(REPO, '.raw', n + '.png')
   const warnAs = async (o, text, name) => { await fake(o); await win.getByRole('button', { name: '立即刷新' }).click(); check(`${name}:说清楚,列表还在`, await until(async () => await win.getByText(text).count() && await win.locator('.ghx-row').count() === 5, 12000)); await s.shot(name) }
   try {
     await until(() => s.ev(() => !!window.__github))
+    if (NET) {
+      const { core } = await import('./fake-host.mjs')
+      const call = (path, headers) => s.ev(async ([path, headers]) => { const r = await window.__github.real.net.request('https://api.github.com' + path, { method: 'GET', timeoutMs: 30000, headers }); return { status: r.status, headers: { ...r.headers }, n: [].concat(r.json()).length } }, [path, headers])
+      const base = { Accept: 'application/vnd.github.star+json', 'X-GitHub-Api-Version': '2022-11-28' }
+      const a = await call('/users/octocat/starred?per_page=1&page=1', base); console.log('NOTE ', JSON.stringify({ status: a.status, n: a.n, keys: Object.keys(a.headers).filter((k) => /link|ratelimit|retry/i.test(k)) }))
+      check('真网络:请求头送到了,回 200', a.status === 200); check('真网络:认得出还有下一页', core.hasNext(a.headers), a.headers.link); check('真网络:限流头是小写键', a.headers['x-ratelimit-remaining'] !== undefined && a.headers['x-ratelimit-reset'] !== undefined)
+      const sp = await settings(); await sp.locator('input[type="password"]').fill('github_pat_NOT_A_REAL_TOKEN'); await sp.getByRole('button', { name: '连接', exact: true }).last().click()
+      check('真网络:乱写的 Token 回 401,说不认', await until(() => sp.getByText('GitHub 不认这枚 Token').count(), 20000)); return
+    }
     // ── 没连接
     await space(); check('没连接时说明缺什么', await until(() => win.getByText('还没有连接 GitHub').count(), 8000)); await s.sleep(500); if (!SIZE) await s.shot('empty')
     check('没填 Token 时不建表', !fs.existsSync(file()))
