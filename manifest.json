@@ -1,0 +1,29 @@
+{
+  "id": "github",
+  "name": "GitHub",
+  "nameEn": "GitHub",
+  "version": "0.1.0",
+  "apiVersion": 1,
+  "minAppVersion": "2.14.3",
+  "isDesktopOnly": true,
+  "main": "main.js",
+  "capabilities": ["databases"],
+  "network": ["api.github.com"],
+  "description": "把 GitHub 的星标收进一张可以自己加标签、笔记和列的表，等你处理的 Issue 和 PR 单独列在一处。只读，不往 GitHub 写任何东西。你改过的格子和写的笔记，再次同步不会覆盖。",
+  "descriptionEn": "Keeps your GitHub stars in a table where you can add your own tags, notes and columns, and lists the issues and pull requests waiting on you in one place. Read-only: nothing is written to GitHub. Later syncs never overwrite cells you changed or notes you wrote.",
+  "onboarding": {
+    "intro": "填一次只读 Token，星标会变成一张收藏表，等你处理的 Issue 和 PR 会列在「等我处理的」里。",
+    "steps": [
+      { "title": "填 Token", "description": "本插件设置页的「去 GitHub 新建」会打开新建页，拉到底点「Generate token」，复制回来粘贴到设置页的「连接」。Token 只存在这台电脑的系统加密存储里。" },
+      { "title": "打开 GitHub", "description": "点左侧的「GitHub」图标。第一个标签是等我处理的，第二个是星标。" }
+    ],
+    "settings": true,
+    "en": {
+      "intro": "Add a read-only token once. Your stars become a table, and the issues and pull requests waiting on you are listed in one place.",
+      "steps": [
+        { "title": "Add a token", "description": "\"Create on GitHub\" on this plugin's settings page opens the new-token page. Scroll down, choose \"Generate token\", copy it, and paste it under Connection. It is kept only in this computer's encrypted storage." },
+        { "title": "Open GitHub", "description": "Choose the GitHub icon on the left. The first tab lists what is waiting on you, the second is your stars." }
+      ]
+    }
+  }
+}

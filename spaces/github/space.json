@@ -1,0 +1,9 @@
+{
+  "id": "github",
+  "name": { "zh": "GitHub", "en": "GitHub" },
+  "icon": "git-branch",
+  "iconFile": "icon.svg",
+  "version": "0.1.0",
+  "layout": { "main": [{ "type": "plugin:github:inbox", "mainPage": true, "pinned": true }, { "type": "plugin:github:stars" }], "left": [], "right": [] },
+  "requires": { "views": ["plugin:github:inbox", "plugin:github:stars", "amadeus-db"] }
+}
